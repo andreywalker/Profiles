@@ -11,7 +11,6 @@ import androidx.work.WorkerParameters
 import com.example.profiles.ProfilesApp
 import java.util.concurrent.TimeUnit
 
-/** Every 2 hours: check the server and, if it's alive, upload the data. */
 class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
 
     override suspend fun doWork(): Result {

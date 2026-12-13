@@ -17,15 +17,13 @@ import kotlinx.coroutines.withContext
 import retrofit2.Response
 import java.io.IOException
 
-/** Result of one API call. */
 sealed interface ApiResult<out T> {
     data class Success<T>(val data: T) : ApiResult<T>
-    data object Unreachable : ApiResult<Nothing>                          // no connection / timeout
+    data object Unreachable : ApiResult<Nothing>
     data class HttpError(val code: Int, val message: String?) : ApiResult<Nothing>
-    data class Failure(val message: String) : ApiResult<Nothing>          // anything else
+    data class Failure(val message: String) : ApiResult<Nothing>
 }
 
-/** The only place that talks to the backup server. ViewModels never call Retrofit directly. */
 class BackupRepository(private val local: ProfilesRepository) {
 
     suspend fun serverUrl(): String =
@@ -50,7 +48,7 @@ class BackupRepository(private val local: ProfilesRepository) {
                 if (response.isSuccessful && body != null) ApiResult.Success(body)
                 else ApiResult.HttpError(response.code(), errorMessage(response))
             } catch (e: CancellationException) {
-                throw e                                   // never swallow coroutine cancellation
+                throw e
             } catch (e: IOException) {
                 ApiResult.Unreachable
             } catch (e: Exception) {
