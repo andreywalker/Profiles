@@ -68,4 +68,8 @@ dependencies {
     implementation(libs.material.icons)
     implementation(libs.retrofit)
     implementation(libs.retrofit.gson)
+    implementation(libs.okhttp)
+}
+ksp {
+    arg("room.schemaLocation", "$projectDir/schemas")
 }

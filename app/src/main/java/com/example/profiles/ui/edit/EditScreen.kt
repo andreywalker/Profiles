@@ -1,29 +1,61 @@
 package com.example.profiles.ui.edit
 
-
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.outlined.CalendarMonth
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.material3.Button
+import androidx.compose.material3.DatePicker
+import androidx.compose.material3.DatePickerDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.rememberDatePickerState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.profiles.R
-import com.example.profiles.ui.components.*
+import com.example.profiles.ui.components.Avatar
+import com.example.profiles.ui.components.BackButton
+import com.example.profiles.ui.components.LoadingBox
+import com.example.profiles.ui.components.NameDialog
+import com.example.profiles.ui.components.SectionHeader
+import com.example.profiles.ui.components.displayName
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneOffset
@@ -37,185 +69,204 @@ fun EditScreen(
     viewModel: EditViewModel = viewModel(factory = EditViewModel.Factory)
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
-    var showNewGroupDialog by rememberSaveable { mutableStateOf(false) }
-    val groups by viewModel.groups.collectAsStateWithLifecycle()
-    val fieldDefs by viewModel.fieldDefs.collectAsStateWithLifecycle()
-
+    val context = LocalContext.current
+    val pickPhoto = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        uri?.let { viewModel.onPhotoPicked(context, it) }
+    }
     var showDatePicker by rememberSaveable { mutableStateOf(false) }
-    var showGroupMenu by remember { mutableStateOf(false) }
-
-    val pickPhoto = rememberLauncherForActivityResult(
-        ActivityResultContracts.PickVisualMedia()
-    ) { uri -> uri?.let(viewModel::onPhotoPicked) }
-
-    // go back once saved
-    LaunchedEffect(state.saved) { if (state.saved) onDone() }
+    var showNewGroup by rememberSaveable { mutableStateOf(false) }
+    var showNewField by rememberSaveable { mutableStateOf(false) }
 
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text(if (viewModel.isNew) stringResource(R.string.new_profile) else state.title) },
-                navigationIcon = {
-                    IconButton(onClick = onDone) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.back))
-                    }
+                title = {
+                    Text(if (state.isNew) stringResource(R.string.new_person) else state.originalName)
                 },
+                navigationIcon = { BackButton(onDone) },
                 actions = {
-                    Button(onClick = viewModel::save, modifier = Modifier.padding(end = 8.dp)) {
+                    TextButton(onClick = { viewModel.save(onDone) }, enabled = state.loaded && !state.saving) {
                         Text(stringResource(R.string.save))
                     }
                 }
             )
         }
     ) { padding ->
-        if (!state.loaded) return@Scaffold
-        val err = state.showErrors
+        if (!state.loaded) {
+            LoadingBox(Modifier.padding(padding))
+            return@Scaffold
+        }
+        val f = state.form
+        val e = state.errors.takeIf { state.showErrors }
 
         Column(
-            modifier = Modifier
-                .padding(padding)
-                .fillMaxSize()
-                .verticalScroll(rememberScrollState())
-                .imePadding()
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
+            Modifier.padding(padding).fillMaxSize().imePadding().verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp)
         ) {
-            // Photo
-            Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-                Avatar(state.photoPath, size = 112.dp)
-                Row {
+            // photo
+            Column(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                Box(Modifier.clickable {
+                    pickPhoto.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                }) { Avatar(f.photo, size = 96.dp) }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     TextButton(onClick = {
                         pickPhoto.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                    }) {
-                        Text(stringResource(if (state.photoPath == null) R.string.add_photo else R.string.change_photo))
-                    }
-                    if (state.photoPath != null) {
-                        TextButton(onClick = viewModel::onRemovePhoto) { Text(stringResource(R.string.remove_photo)) }
-                    }
+                    }) { Text(stringResource(if (f.photo == null) R.string.add_photo else R.string.change_photo)) }
+                    if (f.photo != null) TextButton(onClick = viewModel::removePhoto) { Text(stringResource(R.string.remove_photo)) }
                 }
             }
 
-            SectionCard(stringResource(R.string.section_main_info)) {
-                FormField(state.name, { v -> viewModel.update { it.copy(name = v) } },
-                    stringResource(R.string.called_name), required = true, showError = err)
-                FormField(state.firstName, viewModel::onFirstNameChange,
-                    stringResource(R.string.first_name), required = true, showError = err)
-                FormField(state.surname, { v -> viewModel.update { it.copy(surname = v) } },
-                    stringResource(R.string.surname), required = true, showError = err)
+            SectionHeader(stringResource(R.string.section_main), Modifier.padding(start = 0.dp))
+            Field(stringResource(R.string.first_name_required), f.firstName, e?.firstName, capitalize = true) { v ->
+                viewModel.update { it.copy(firstName = v) }
+            }
+            Field(stringResource(R.string.surname), f.surname, capitalize = true) { v -> viewModel.update { it.copy(surname = v) } }
+            DateField(f.birthDate, e?.birthDate) { showDatePicker = true }
+            GroupPicker(state, onNewGroup = { showNewGroup = true }) { id -> viewModel.update { it.copy(groupId = id) } }
 
+            SectionHeader(stringResource(R.string.section_met), Modifier.padding(start = 0.dp))
+            Field(stringResource(R.string.met_hint), f.met, singleLine = false) { v -> viewModel.update { it.copy(met = v) } }
 
-                ClickableField(
-                    value = state.birthDate?.format(DateTimeFormatter.ofLocalizedDate(FormatStyle.MEDIUM)) ?: "",
-                    label = stringResource(R.string.birth_date),
-                    onClick = { showDatePicker = true },
-                    trailingIcon = Icons.Outlined.CalendarMonth,
-                    isError = err && state.birthDate == null
-                )
+            SectionHeader(stringResource(R.string.section_subtitle), Modifier.padding(start = 0.dp))
+            Field(stringResource(R.string.subtitle_hint), f.subtitle) { v -> viewModel.update { it.copy(subtitle = v) } }
 
-                Box {
-                    ClickableField(
-                        value = groups.firstOrNull { it.id == state.groupId }?.displayName() ?: "",
-                        label = stringResource(R.string.group),
-                        onClick = { showGroupMenu = true },
-                        trailingIcon = Icons.Filled.ArrowDropDown
-                    )
-                    DropdownMenu(expanded = showGroupMenu, onDismissRequest = { showGroupMenu = false }) {
-                        groups.forEach { g ->
-                            DropdownMenuItem(
-                                text = { Text(g.displayName()) },
-                                onClick = {
-                                    viewModel.update { it.copy(groupId = g.id) }
-                                    showGroupMenu = false
-                                }
-                            )
-                        }
-                        HorizontalDivider()
-                        DropdownMenuItem(
-                            text = { Text(stringResource(R.string.new_group)) },
-                            leadingIcon = { Icon(Icons.Filled.Add, contentDescription = null) },
-                            onClick = {
-                                showGroupMenu = false
-                                showNewGroupDialog = true
-                            }
-                        )
-                    }
-                }
+            SectionHeader(stringResource(R.string.section_contacts), Modifier.padding(start = 0.dp))
+            Field(stringResource(R.string.phone), f.phone, e?.phone, keyboard = KeyboardType.Phone) { v ->
+                viewModel.update { it.copy(phone = v) }
+            }
+            Field(stringResource(R.string.telegram), f.telegram) { v -> viewModel.update { it.copy(telegram = v) } }
+            Field(stringResource(R.string.instagram), f.instagram) { v -> viewModel.update { it.copy(instagram = v) } }
+            Field(stringResource(R.string.other_media), f.otherMedia, keyboard = KeyboardType.Uri) { v ->
+                viewModel.update { it.copy(otherMedia = v) }
             }
 
-            SectionCard(stringResource(R.string.section_met)) {
-                FormField(state.met, { v -> viewModel.update { it.copy(met = v) } },
-                    stringResource(R.string.met_label), required = true, showError = err, multiline = true)
+            // fields come ordered with Facts last
+            SectionHeader(stringResource(R.string.section_custom_fields), Modifier.padding(start = 0.dp))
+            state.fields.forEach { def ->
+                Field(def.displayName(), f.values[def.id].orEmpty(), singleLine = false) { v -> viewModel.setValue(def.id, v) }
+            }
+            TextButton(onClick = { showNewField = true }) {
+                Icon(Icons.Filled.Add, null)
+                Text(stringResource(R.string.new_field), Modifier.padding(start = 8.dp))
             }
 
-            SectionCard(stringResource(R.string.section_subtitle)) {
-                FormField(state.subtitle, { v -> viewModel.update { it.copy(subtitle = v) } },
-                    stringResource(R.string.subtitle_label), required = true, showError = err)
-            }
-
-            SectionCard(stringResource(R.string.section_contacts)) {
-                FormField(state.phone, { v -> viewModel.update { it.copy(phone = v) } },
-                    stringResource(R.string.phone), keyboardType = KeyboardType.Phone)
-                FormField(state.telegram, { v -> viewModel.update { it.copy(telegram = v) } },
-                    stringResource(R.string.telegram))
-                FormField(state.instagram, { v -> viewModel.update { it.copy(instagram = v) } },
-                    stringResource(R.string.instagram))
-                FormField(state.otherMedia, { v -> viewModel.update { it.copy(otherMedia = v) } },
-                    stringResource(R.string.other_media), keyboardType = KeyboardType.Uri)
-            }
-
-            SectionCard(stringResource(R.string.section_custom_fields)) {
-                // DAO order puts Facts last
-                fieldDefs.forEach { def ->
-                    FormField(
-                        value = state.customValues[def.id] ?: "",
-                        onValueChange = { viewModel.onCustomValueChange(def.id, it) },
-                        label = def.displayName(),
-                        multiline = !def.deletable || def.builtInKey == "wishlist"
-                    )
-                }
-            }
+            Spacer(Modifier.height(16.dp))
+            Button(
+                onClick = { viewModel.save(onDone) },
+                enabled = !state.saving,
+                modifier = Modifier.fillMaxWidth()
+            ) { Text(stringResource(R.string.save)) }
+            Spacer(Modifier.height(24.dp))
         }
+    }
+
+    if (showNewGroup) {
+        NameDialog(
+            title = stringResource(R.string.new_group),
+            label = stringResource(R.string.group_name),
+            confirmText = stringResource(R.string.create),
+            existingNames = state.groups.map { it.name },
+            onDismiss = { showNewGroup = false },
+            onConfirm = viewModel::addGroup
+        )
+    }
+    if (showNewField) {
+        NameDialog(
+            title = stringResource(R.string.new_field),
+            label = stringResource(R.string.field_name),
+            confirmText = stringResource(R.string.create),
+            existingNames = state.fields.map { it.name },
+            onDismiss = { showNewField = false },
+            onConfirm = viewModel::addField
+        )
     }
 
     if (showDatePicker) {
-        BirthDatePicker(
-            initial = state.birthDate,
-            onDismiss = { showDatePicker = false },
-            onPicked = { date -> viewModel.update { it.copy(birthDate = date) } }
+        val pickerState = rememberDatePickerState(
+            initialSelectedDateMillis = state.form.birthDate?.atStartOfDay(ZoneOffset.UTC)?.toInstant()?.toEpochMilli()
         )
-    }
-    if (showNewGroupDialog) {
-        GroupNameDialog(
-            title = stringResource(R.string.new_group),
-            confirmText = stringResource(R.string.create),
-            existingNames = groups.map { it.displayName() },
-            onDismiss = { showNewGroupDialog = false },
-            onConfirm = viewModel::createGroup
-        )
+        DatePickerDialog(
+            onDismissRequest = { showDatePicker = false },
+            confirmButton = {
+                TextButton(onClick = {
+                    pickerState.selectedDateMillis?.let { millis ->
+                        val date = Instant.ofEpochMilli(millis).atZone(ZoneOffset.UTC).toLocalDate()
+                        viewModel.update { it.copy(birthDate = date) }
+                    }
+                    showDatePicker = false
+                }) { Text(stringResource(R.string.ok)) }
+            },
+            dismissButton = { TextButton(onClick = { showDatePicker = false }) { Text(stringResource(R.string.cancel)) } }
+        ) { DatePicker(pickerState) }
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun BirthDatePicker(initial: LocalDate?, onDismiss: () -> Unit, onPicked: (LocalDate) -> Unit) {
-    val pickerState = rememberDatePickerState(
-        initialSelectedDateMillis = initial?.atStartOfDay(ZoneOffset.UTC)?.toInstant()?.toEpochMilli(),
-        selectableDates = object : SelectableDates {
-            override fun isSelectableDate(utcTimeMillis: Long) = utcTimeMillis <= System.currentTimeMillis()
-        }
+private fun Field(
+    label: String,
+    value: String,
+    error: Int? = null,
+    singleLine: Boolean = true,
+    capitalize: Boolean = false,
+    keyboard: KeyboardType = KeyboardType.Text,
+    onChange: (String) -> Unit
+) {
+    OutlinedTextField(
+        value = value,
+        onValueChange = onChange,
+        label = { Text(label) },
+        singleLine = singleLine,
+        isError = error != null,
+        supportingText = if (error != null) ({ Text(stringResource(error)) }) else null,
+        keyboardOptions = KeyboardOptions(
+            keyboardType = keyboard,
+            capitalization = if (capitalize) KeyboardCapitalization.Words else KeyboardCapitalization.Sentences
+        ),
+        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
     )
-    DatePickerDialog(
-        onDismissRequest = onDismiss,
-        confirmButton = {
-            TextButton(onClick = {
-                pickerState.selectedDateMillis?.let {
-                    onPicked(Instant.ofEpochMilli(it).atZone(ZoneOffset.UTC).toLocalDate())
-                }
-                onDismiss()
-            }) { Text(stringResource(android.R.string.ok)) }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text(stringResource(android.R.string.cancel)) }
+}
+
+@Composable
+private fun DateField(date: LocalDate?, error: Int?, onClick: () -> Unit) {
+    Box(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+        OutlinedTextField(
+            value = date?.format(DateTimeFormatter.ofLocalizedDate(FormatStyle.MEDIUM)).orEmpty(),
+            onValueChange = {},
+            readOnly = true,
+            label = { Text(stringResource(R.string.birth_date_required)) },
+            trailingIcon = { Icon(Icons.Outlined.CalendarMonth, null) },
+            isError = error != null,
+            supportingText = if (error != null) ({ Text(stringResource(error)) }) else null,
+            modifier = Modifier.fillMaxWidth()
+        )
+        Box(Modifier.matchParentSize().clickable(onClick = onClick))
+    }
+}
+
+@Composable
+private fun GroupPicker(state: EditUiState, onNewGroup: () -> Unit, onSelect: (String) -> Unit) {
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    val selected = state.groups.find { it.id == state.form.groupId }
+    Box(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+        OutlinedTextField(
+            value = selected?.displayName() ?: stringResource(R.string.no_group),
+            onValueChange = {},
+            readOnly = true,
+            label = { Text(stringResource(R.string.group)) },
+            trailingIcon = { Icon(Icons.Filled.ArrowDropDown, null) },
+            modifier = Modifier.fillMaxWidth()
+        )
+        Box(Modifier.matchParentSize().clickable { expanded = true })
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            state.groups.forEach { g ->
+                DropdownMenuItem(text = { Text(g.displayName()) }, onClick = { onSelect(g.id); expanded = false })
+            }
+            HorizontalDivider()
+            DropdownMenuItem(
+                text = { Text(stringResource(R.string.new_group)) },
+                leadingIcon = { Icon(Icons.Filled.Add, null) },
+                onClick = { expanded = false; onNewGroup() }
+            )
         }
-    ) { DatePicker(state = pickerState) }
+    }
 }

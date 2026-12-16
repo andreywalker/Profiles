@@ -1,69 +1,84 @@
 package com.example.profiles.ui.main
 
-
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.profiles.ProfilesApp
-import com.example.profiles.data.Group
-import com.example.profiles.data.Person
+import com.example.profiles.R
 import com.example.profiles.data.ProfilesRepository
+import com.example.profiles.domain.Group
+import com.example.profiles.domain.Person
 import com.example.profiles.sync.SyncManager
 import com.example.profiles.sync.SyncState
-import kotlinx.coroutines.flow.*
+import com.example.profiles.utils.Messenger
+import com.example.profiles.utils.UiMessage
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
 data class PersonItem(val person: Person, val group: Group?)
 
 data class MainUiState(
-    val groups: List<Group> = emptyList(),
     val loaded: Boolean = false,
-    val people: List<PersonItem> = emptyList(),
-    val selectedGroupId: Long? = null,      // null = "All"
-    val query: String = ""
+    val query: String = "",
+    val groups: List<Group> = emptyList(),
+    val selectedGroupId: String? = null,     // null = all
+    val people: List<PersonItem> = emptyList()
 )
 
-class MainViewModel(private val repo: ProfilesRepository, private val syncManager: SyncManager) : ViewModel() {
+class MainViewModel(
+    private val repo: ProfilesRepository,
+    private val syncManager: SyncManager?,
+    private val messenger: Messenger
+) : ViewModel() {
 
-    val syncState: StateFlow<SyncState> = syncManager.state
-    fun onSyncClick() = syncManager.requestSync()
     private val query = MutableStateFlow("")
-    private val selectedGroupId = MutableStateFlow<Long?>(null)
+    private val selectedGroup = MutableStateFlow<String?>(null)
 
     val state: StateFlow<MainUiState> = combine(
-        repo.observePeople(), repo.observeGroups(), query, selectedGroupId
+        repo.observePeople(), repo.observeGroups(), query, selectedGroup
     ) { people, groups, q, selected ->
-        val groupsById = groups.associateBy { it.id }
-        // if the selected group was deleted, fall back to "All"
-        val sel = selected?.takeIf { it in groupsById }
-        val text = q.trim()
-
-        val items = people
-            .filter { sel == null || it.groupId == sel }
-            .filter { p ->
-                text.isEmpty() || listOf(p.firstName, p.surname, p.name)
-                    .any { it.contains(text, ignoreCase = true) }
-            }
-            .map { PersonItem(it, groupsById[it.groupId]) }
-
-        MainUiState(loaded = true, groups = groups, people = items, selectedGroupId = sel, query = q)
+        val byId = groups.associateBy { it.id }
+        val validSelected = selected?.takeIf { it in byId }
+        val needle = q.trim()
+        MainUiState(
+            loaded = true,
+            query = q,
+            groups = groups,
+            selectedGroupId = validSelected,
+            people = people
+                .filter { validSelected == null || it.groupId == validSelected }
+                .filter { needle.isEmpty() || it.fullName.contains(needle, ignoreCase = true) }
+                .map { PersonItem(it, byId[it.groupId]) }
+        )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), MainUiState())
 
+    val syncState: StateFlow<SyncState> = syncManager?.state ?: flowOf(SyncState())
+        .stateIn(viewModelScope, SharingStarted.Eagerly, SyncState())
+
     fun onQueryChange(value: String) { query.value = value }
-    fun onGroupSelected(id: Long?) { selectedGroupId.value = id }
+    fun onGroupSelected(id: String?) { selectedGroup.value = id }
+
     fun addGroup(name: String) {
         viewModelScope.launch {
-            val id = repo.addGroup(name)
-            selectedGroupId.value = id
+            repo.addGroup(name)
+            messenger.show(UiMessage(R.string.msg_group_created, listOf(name)))
         }
     }
+
+    fun onSyncClick() { syncManager?.requestSync() }
+
     companion object {
         val Factory = viewModelFactory {
             initializer {
                 val app = this[APPLICATION_KEY] as ProfilesApp
-                MainViewModel(app.repository, app.syncManager)
+                MainViewModel(app.current.repository, app.current.syncManager, app.messenger)
             }
         }
     }

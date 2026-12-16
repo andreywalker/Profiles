@@ -1,67 +1,89 @@
 package com.example.profiles.notifications
 
 import android.content.Context
-import androidx.work.*
+import androidx.work.CoroutineWorker
+import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.ExistingWorkPolicy
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.PeriodicWorkRequestBuilder
+import androidx.work.WorkManager
+import androidx.work.WorkerParameters
 import com.example.profiles.ProfilesApp
 import com.example.profiles.R
-import com.example.profiles.data.ReminderLog
-import com.example.profiles.utils.*
-import kotlinx.coroutines.flow.first
+import com.example.profiles.domain.Birthdays
+import com.example.profiles.domain.BuiltIn
+import kotlinx.coroutines.CancellationException
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
-import java.util.Locale
+import java.time.format.FormatStyle
 import java.util.concurrent.TimeUnit
 
+/**
+ * Once a day: birthday reminders 30, 15 and 7 days ahead for the signed-in user's people.
+ * Dates are computed on every run, so a changed birth date or a deleted person is picked up
+ * automatically; the reminder log (unique per person, birthday and day count) prevents duplicates.
+ */
 class BirthdayWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
 
     override suspend fun doWork(): Result {
-        val repo = (applicationContext as ProfilesApp).repository
-        // notifications in the app's chosen language
-        val ctx = LocaleHelper.wrap(applicationContext, repo.getSettingBlocking("language") ?: "system")
+        val app = applicationContext as ProfilesApp
+        val session = app.data.value ?: return Result.success()
+        val repo = session.repository
+        val res = app.localizedContext().resources
         val today = LocalDate.now()
-        val wishlistDef = repo.observeFieldDefs().first().firstOrNull { it.builtInKey == "wishlist" }
+        val dateFormat = DateTimeFormatter.ofLocalizedDate(FormatStyle.LONG).withLocale(res.configuration.locales[0])
+        val groups = repo.getGroups().associateBy { it.id }
 
-        for (p in repo.getAllPeople()) {
-            val next = nextBirthday(p.birthDate, today)
-            val days = daysUntil(next, today)
+        return try {
+            for (p in repo.getPeople()) {
+                val days = Birthdays.daysUntil(p.birthDate, today)
+                val due = Birthdays.dueReminder(days) ?: continue
+                val birthday = Birthdays.next(p.birthDate, today)
+                val turns = birthday.year - p.birthDate.year
 
-            // smallest threshold that covers "days": 20 → 30, 10 → 15, 3 → 7, 40 → none.
-            // If the phone was off on the exact day, the reminder still comes once.
-            val threshold = REMINDER_DAYS.firstOrNull { days <= it } ?: continue
-            if (repo.reminderSent(p.id, next, threshold)) continue
-            val title = if (days == 0) {
-                ctx.getString(R.string.reminder_title_today, p.name)
-            } else {
-                ctx.getString(R.string.reminder_title, p.name,
-                    ctx.resources.getQuantityString(R.plurals.days, days, days))
+                val title = res.getQuantityString(R.plurals.notif_birthday_title, days, p.fullName, days)
+                val lines = buildList {
+                    add(res.getString(R.string.notif_birthday_turns, turns, birthday.format(dateFormat)))
+                    val group = groups[p.groupId]?.takeIf { !it.isDefault }?.name
+                    listOfNotNull(p.subtitle.takeIf { it.isNotBlank() }, group)
+                        .takeIf { it.isNotEmpty() }?.let { add(it.joinToString(" · ")) }
+                    p.values[BuiltIn.WISHLIST_ID]?.takeIf { it.isNotBlank() }?.let {
+                        add(res.getString(R.string.notif_birthday_wishlist, it))
+                    }
+                }
+                val text = lines.joinToString("\n")
+
+                if (repo.logReminder(p.id, birthday, due, title, text)) {
+                    NotificationHelper.showBirthday(
+                        applicationContext, p.id, "${p.id}-$birthday-$due".hashCode(), title, text
+                    )
+                }
             }
-
-            val date = next.format(DateTimeFormatter.ofPattern("d MMMM", Locale.getDefault()))
-            val lines = mutableListOf(ctx.getString(R.string.reminder_turns, ageOf(p.birthDate, next), date))
-            if (p.subtitle.isNotBlank()) lines += p.subtitle
-            wishlistDef?.let { def ->
-                repo.getFieldValues(p.id).firstOrNull { it.fieldId == def.id }?.value
-            }?.let { lines += ctx.getString(R.string.reminder_wishlist, it) }
-            val text = lines.joinToString("\n")
-
-            NotificationHelper.show(ctx, p.id, threshold, title, text)
-            repo.logReminder(ReminderLog(p.id, next, threshold, title, text, System.currentTimeMillis()))        }
-        return Result.success()
+            Result.success()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (runAttemptCount < 3) Result.retry() else Result.failure()
+        }
     }
 
     companion object {
-        private val REMINDER_DAYS = listOf(7, 15, 30)   // ascending
+        private const val DAILY = "birthday_reminders"
+        private const val NOW = "birthday_reminders_now"
 
-        /** Daily background check, kept by Android across app restarts and reboots. */
         fun schedule(context: Context) {
-            val request = PeriodicWorkRequestBuilder<BirthdayWorker>(1, TimeUnit.DAYS).build()
-            WorkManager.getInstance(context)
-                .enqueueUniquePeriodicWork("birthdays", ExistingPeriodicWorkPolicy.KEEP, request)
+            WorkManager.getInstance(context).enqueueUniquePeriodicWork(
+                DAILY,
+                ExistingPeriodicWorkPolicy.KEEP,
+                PeriodicWorkRequestBuilder<BirthdayWorker>(1, TimeUnit.DAYS).build()
+            )
         }
 
-        /** Extra check right now, e.g. on app start. */
+        /** After a birth date changes or a person is added: check right away instead of tomorrow. */
         fun runNow(context: Context) {
-            WorkManager.getInstance(context).enqueue(OneTimeWorkRequestBuilder<BirthdayWorker>().build())
+            WorkManager.getInstance(context).enqueueUniqueWork(
+                NOW, ExistingWorkPolicy.REPLACE, OneTimeWorkRequestBuilder<BirthdayWorker>().build()
+            )
         }
     }
 }

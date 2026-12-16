@@ -1,180 +1,297 @@
 package com.example.profiles.data
 
 import androidx.room.withTransaction
-import kotlinx.coroutines.flow.first
+import com.example.profiles.data.local.AppDb
+import com.example.profiles.data.local.FieldValueEntity
+import com.example.profiles.data.local.HistoryEntity
+import com.example.profiles.data.local.PendingChangeEntity
+import com.example.profiles.data.local.ReminderEntity
+import com.example.profiles.data.local.ServerProfileEntity
+import com.example.profiles.data.local.toDomain
+import com.example.profiles.data.local.toEntity
+import com.example.profiles.data.local.valueEntities
+import com.example.profiles.data.remote.OpDto
+import com.example.profiles.data.remote.decodeOps
+import com.example.profiles.data.remote.encodeOps
+import com.example.profiles.data.remote.personFromJson
+import com.example.profiles.data.remote.toDto
+import com.example.profiles.data.remote.toJson
+import com.example.profiles.domain.BuiltIn
+import com.example.profiles.domain.ChangeOp
+import com.example.profiles.domain.DataSet
+import com.example.profiles.domain.FieldDef
+import com.example.profiles.domain.FieldType
+import com.example.profiles.domain.Group
+import com.example.profiles.domain.HistoryEntry
+import com.example.profiles.domain.HistoryType
+import com.example.profiles.domain.Person
+import com.example.profiles.domain.RecordKind
+import com.example.profiles.domain.Reminder
+import com.example.profiles.domain.ServerProfile
+import com.example.profiles.domain.newId
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
 import java.time.LocalDate
 
-class ProfilesRepository(private val db: AppDb) {
-    private val persons = db.personDao()
-    private val groups = db.groupDao()
-    private val fields = db.fieldDao()
-    private val settings = db.settingDao()
-    private val history = db.historyDao()
+data class DeletedGroup(val group: Group, val memberIds: List<String>)
+data class DeletedField(val field: FieldDef, val values: List<FieldValueEntity>)
+data class PendingChange(val id: String, val createdAt: Long, val ops: List<OpDto>)
 
-    suspend fun getPerson(id: Long): Person? = persons.observe(id).first()
-    suspend fun getFieldValues(personId: Long): List<FieldValue> = fields.getValues(personId)
-    suspend fun defaultGroupId(): Long = groups.getDefault().id
-    fun observePeople() = persons.observeAll()
-    fun observePerson(id: Long) = persons.observe(id)
-    fun observeFieldValues(personId: Long) = fields.observeValues(personId)
+/**
+ * All local data of one session (guest or account). The single place that writes to the database.
+ *
+ * When sync is on, every user action also saves its changes as one pending block in the same
+ * transaction, so a change is never saved without being queued for the server (or the reverse).
+ */
+class ProfilesRepository(
+    private val db: AppDb,
+    private val recordChanges: () -> Boolean
+) {
+    private val dao = db.profilesDao()
+    private val historyDao = db.historyDao()
+    private val reminderDao = db.reminderDao()
+    private val syncDao = db.syncDao()
 
-    data class DeletedGroup(val group: Group, val memberIds: List<Long>)
-    data class DeletedField(val def: FieldDef, val values: List<FieldValue>)
+    // ---- reading ----
 
-    suspend fun savePerson(person: Person, values: Map<Long, String>): Long = db.withTransaction {
-        val before = if (person.id == 0L) null else snapshot(person.id)
+    fun observeGroups(): Flow<List<Group>> = dao.observeGroups().map { list -> list.map { it.toDomain() } }
+    fun observeFields(): Flow<List<FieldDef>> = dao.observeFields().map { list -> list.map { it.toDomain() } }
+    fun observePeople(): Flow<List<Person>> = dao.observePeople().map { list -> list.map { it.toDomain() } }
+    fun observePerson(id: String): Flow<Person?> = dao.observePerson(id).map { it?.toDomain() }
 
-        val id = if (person.id == 0L) persons.insert(person)
-        else { persons.update(person); person.id }
-        values.forEach { (fieldId, value) -> if (value.isBlank()) fields.deleteValue(id, fieldId) }
-        fields.upsertValues(
-            values.filterValues { it.isNotBlank() }.map { (f, v) -> FieldValue(id, f, v.trim()) }
-        )
+    suspend fun getPerson(id: String): Person? = dao.getPerson(id)?.toDomain()
+    suspend fun getPeople(): List<Person> = dao.getPeople().map { it.toDomain() }
+    suspend fun getFields(): List<FieldDef> = dao.getFields().map { it.toDomain() }
+    suspend fun getGroups(): List<Group> = dao.getGroups().map { it.toDomain() }
 
-        val after = snapshot(id)!!
-        when {
-            before == null -> log(HistoryType.CREATED, null, after)
-            before != after -> log(HistoryType.UPDATED, before, after)   // saved without changes → no entry
+    suspend fun readAll(): DataSet = db.withTransaction {
+        DataSet(getGroups(), getFields(), getPeople())
+    }
+
+    // ---- people ----
+
+    suspend fun savePerson(person: Person) = db.withTransaction {
+        val before = getPerson(person.id)
+        writePerson(person)
+        addHistory(if (before == null) HistoryType.CREATED else HistoryType.UPDATED, person.fullName, person.id, before, person)
+        record(listOf(ChangeOp.UpsertPerson(getPerson(person.id)!!)))
+    }
+
+    /** Returns the deleted person, for Undo. */
+    suspend fun deletePerson(id: String): Person? = db.withTransaction {
+        val before = getPerson(id) ?: return@withTransaction null
+        dao.deletePerson(id)
+        addHistory(HistoryType.DELETED, before.fullName, id, before, null)
+        record(listOf(ChangeOp.Delete(RecordKind.PERSON, id)))
+        before
+    }
+
+    /** Undo of a deletion: the person comes back and the deletion is marked as reverted in History. */
+    suspend fun restorePerson(person: Person) = db.withTransaction {
+        writePerson(sanitize(person))
+        historyDao.lastDeletion(person.id)?.let { historyDao.markReverted(it.id, System.currentTimeMillis()) }
+        record(listOf(ChangeOp.UpsertPerson(getPerson(person.id)!!)))
+    }
+
+    private suspend fun writePerson(person: Person) {
+        dao.upsertPerson(person.toEntity())
+        dao.deleteValuesOf(person.id)
+        dao.insertValues(person.valueEntities())
+    }
+
+    /** Group and fields that no longer exist are dropped (used when restoring an old snapshot). */
+    private suspend fun sanitize(person: Person): Person {
+        val groupId = if (dao.getGroup(person.groupId) != null) person.groupId else BuiltIn.NO_GROUP_ID
+        val fieldIds = dao.getFields().map { it.id }.toSet()
+        return person.copy(groupId = groupId, values = person.values.filterKeys { it in fieldIds })
+    }
+
+    // ---- groups ----
+
+    suspend fun addGroup(name: String): Group = db.withTransaction {
+        val group = Group(newId(), name.trim())
+        dao.upsertGroup(group.toEntity())
+        record(listOf(ChangeOp.UpsertGroup(group)))
+        group
+    }
+
+    suspend fun renameGroup(group: Group, name: String) = db.withTransaction {
+        val renamed = group.copy(name = name.trim())
+        dao.upsertGroup(renamed.toEntity())
+        record(listOf(ChangeOp.UpsertGroup(renamed)))
+    }
+
+    /** People of the group move to "No group". Returns what Undo needs. */
+    suspend fun deleteGroup(group: Group): DeletedGroup? = db.withTransaction {
+        if (group.isDefault) return@withTransaction null
+        val members = dao.memberIds(group.id)
+        dao.moveMembers(group.id, BuiltIn.NO_GROUP_ID)
+        dao.deleteGroup(group.id)
+        record(listOf(ChangeOp.Delete(RecordKind.GROUP, group.id)) + upsertsOf(members))
+        DeletedGroup(group, members)
+    }
+
+    suspend fun restoreGroup(deleted: DeletedGroup) = db.withTransaction {
+        dao.upsertGroup(deleted.group.toEntity())
+        val stillThere = dao.getPeopleByIds(deleted.memberIds)
+            .filter { it.person.groupId == BuiltIn.NO_GROUP_ID }
+            .map { it.person.id }
+        dao.moveToGroup(stillThere, deleted.group.id)
+        record(listOf(ChangeOp.UpsertGroup(deleted.group)) + upsertsOf(stillThere))
+    }
+
+    // ---- custom fields ----
+    suspend fun addField(name: String, type: FieldType): FieldDef = db.withTransaction {
+        val field = FieldDef(newId(), name.trim(), type, position = dao.maxFieldPosition() + 1)
+        dao.upsertField(field.toEntity())
+        record(listOf(ChangeOp.UpsertField(field)))
+        field
+    }
+
+    suspend fun renameField(field: FieldDef, name: String) = db.withTransaction {
+        val renamed = field.copy(name = name.trim(), builtInKey = null)   // a renamed built-in shows its new name
+        dao.upsertField(renamed.toEntity())
+        record(listOf(ChangeOp.UpsertField(renamed)))
+    }
+
+    /** Facts can't be deleted. Values of the field are deleted with it (cascade). */
+    suspend fun deleteField(field: FieldDef): DeletedField? = db.withTransaction {
+        if (!field.deletable) return@withTransaction null
+        val values = dao.valuesOfField(field.id)
+        dao.deleteField(field.id)
+        record(listOf(ChangeOp.Delete(RecordKind.FIELD, field.id)) + upsertsOf(values.map { it.personId }))
+        DeletedField(field, values)
+    }
+
+    suspend fun restoreField(deleted: DeletedField) = db.withTransaction {
+        dao.upsertField(deleted.field.toEntity())
+        val existing = dao.getPeopleByIds(deleted.values.map { it.personId }).map { it.person.id }.toSet()
+        dao.insertValues(deleted.values.filter { it.personId in existing })
+        record(listOf(ChangeOp.UpsertField(deleted.field)) + upsertsOf(existing.toList()))
+    }
+
+    private suspend fun upsertsOf(personIds: List<String>): List<ChangeOp> =
+        if (personIds.isEmpty()) emptyList()
+        else dao.getPeopleByIds(personIds).map { ChangeOp.UpsertPerson(it.toDomain()) }
+
+    // ---- history ----
+
+    fun observeHistory(since: Long): Flow<List<HistoryEntry>> =
+        historyDao.observe(since).map { list ->
+            list.map {
+                HistoryEntry(
+                    id = it.id,
+                    personId = it.personId,
+                    personName = it.personName,
+                    type = HistoryType.valueOf(it.type),
+                    timestamp = it.timestamp,
+                    before = personFromJson(it.before),
+                    after = personFromJson(it.after),
+                    revertedAt = it.revertedAt
+                )
+            }
         }
-        id
-    }
 
+    suspend fun purgeHistory(before: Long) = historyDao.purge(before)
 
-    suspend fun deletePerson(id: Long): Long? = db.withTransaction {
-        val before = snapshot(id) ?: return@withTransaction null
-        persons.delete(id)                                   // values removed by CASCADE
-        log(HistoryType.DELETED, before, null)
-    }
-
-
-
-
-    fun observeHistory(since: Long) = history.observeSince(since)
-
-    suspend fun purgeHistory(olderThan: Long) = history.deleteOlderThan(olderThan)
-
+    /** Undoes one history entry: a creation is deleted, an edit or a deletion is restored. */
     suspend fun revert(entryId: Long): Boolean = db.withTransaction {
-        val e = history.get(entryId)
-        if (e == null || e.revertedAt != null) return@withTransaction false
-        when (e.type) {
-            HistoryType.CREATED -> persons.delete(e.personId)
-            HistoryType.UPDATED, HistoryType.DELETED -> restore(PersonSnapshot.fromJson(e.before!!))
+        val entry = historyDao.get(entryId) ?: return@withTransaction false
+        if (entry.revertedAt != null || entry.personId == null) return@withTransaction false
+        val before = personFromJson(entry.before)
+        when (HistoryType.valueOf(entry.type)) {
+            HistoryType.CREATED -> {
+                dao.deletePerson(entry.personId)
+                record(listOf(ChangeOp.Delete(RecordKind.PERSON, entry.personId)))
+            }
+            HistoryType.UPDATED, HistoryType.DELETED -> {
+                val person = sanitize(before ?: return@withTransaction false)
+                writePerson(person)
+                record(listOf(ChangeOp.UpsertPerson(getPerson(person.id)!!)))
+            }
+            HistoryType.SYNCED -> return@withTransaction false
         }
-        history.markReverted(e.id, System.currentTimeMillis())
+        historyDao.markReverted(entryId, System.currentTimeMillis())
         true
     }
 
-    suspend fun referencedPhotos(): Set<String> {
-        val keep = persons.getAll().mapNotNullTo(HashSet()) { it.photoPath }
-        history.getAll().forEach { e ->
-            listOfNotNull(e.before, e.after).forEach { json ->
-                PersonSnapshot.fromJson(json).person.photoPath?.let(keep::add)
-            }
-        }
-        return keep
-    }
-
-    private suspend fun snapshot(id: Long): PersonSnapshot? {
-        val p = persons.getById(id) ?: return null
-        return PersonSnapshot(p, fields.getValues(id).associate { it.fieldId to it.value })
-    }
-
-    private suspend fun restore(s: PersonSnapshot) {
-        // the group or a custom field may have been deleted since then
-        val groupId = if (groups.exists(s.person.groupId)) s.person.groupId else groups.getDefault().id
-        persons.upsert(s.person.copy(groupId = groupId))      // re-creates the person if deleted
-        fields.deleteAllValues(s.person.id)
-        val existing = fields.allDefIds().toSet()
-        fields.upsertValues(
-            s.values.filterKeys { it in existing }.map { (f, v) -> FieldValue(s.person.id, f, v) }
-        )
-    }
-
-    private suspend fun log(type: HistoryType, before: PersonSnapshot?, after: PersonSnapshot?): Long {
-        val p = (after ?: before)!!.person
-        return history.insert(
-            HistoryEntry(
-                personId = p.id,
-                personName = "${p.firstName} ${p.surname}",
-                type = type,
+    private suspend fun addHistory(type: HistoryType, name: String, personId: String?, before: Person?, after: Person?) {
+        historyDao.insert(
+            HistoryEntity(
+                personId = personId,
+                personName = name,
+                type = type.name,
+                timestamp = System.currentTimeMillis(),
                 before = before?.toJson(),
-                after = after?.toJson(),
-                timestamp = System.currentTimeMillis()
+                after = after?.toJson()
             )
         )
     }
 
+    // ---- reminders ----
 
+    fun observeReminders(): Flow<List<Reminder>> = reminderDao.observeAll().map { list -> list.map { it.toDomain() } }
 
+    /** false when this reminder was already sent. */
+    suspend fun logReminder(personId: String, birthday: LocalDate, daysBefore: Int, title: String, text: String): Boolean =
+        reminderDao.insert(
+            ReminderEntity(personId, birthday, daysBefore, System.currentTimeMillis(), title, text)
+        ) != -1L
 
+    // ---- sync ----
 
-    fun observeGroups() = groups.observeAll()
-    suspend fun addGroup(name: String) = groups.insert(Group(name = name.trim()))
-    suspend fun renameGroup(group: Group, name: String) = groups.update(group.copy(name = name.trim()))
-    suspend fun deleteGroup(group: Group): DeletedGroup? {
-        if (group.isDefault) return null
-        return db.withTransaction {
-            val members = persons.idsInGroup(group.id)
-            persons.moveGroup(group.id, groups.getDefault().id)
-            groups.delete(group.id)
-            DeletedGroup(group, members)
+    private suspend fun record(ops: List<ChangeOp>, force: Boolean = false) {
+        if (ops.isEmpty() || !(force || recordChanges())) return
+        syncDao.insertPending(PendingChangeEntity(newId(), System.currentTimeMillis(), encodeOps(ops.map { it.toDto() })))
+    }
+
+    suspend fun recordForced(ops: List<ChangeOp>) = record(ops, force = true)
+
+    /** Saves a merge result; its changes are queued for the server if sync is on. */
+    suspend fun applyMerge(data: DataSet, ops: List<ChangeOp>) = db.withTransaction {
+        replaceAll(data, historyEntry = false)
+        record(ops)
+    }
+
+    fun observePendingCount(): Flow<Int> = syncDao.observePendingCount()
+    suspend fun pendingCount(): Int = syncDao.pendingCount()
+    suspend fun getPending(): List<PendingChange> =
+        syncDao.getPending().map { PendingChange(it.id, it.createdAt, decodeOps(it.ops)) }
+    suspend fun deletePending(ids: List<String>) = syncDao.deletePending(ids)
+    suspend fun clearPending() = syncDao.clearPending()
+
+    /**
+     * Replaces all data, e.g. with the server's copy. With [onlyIfNothingPending] nothing is replaced
+     * when the user changed something meanwhile (returns false); the next sync sends it first.
+     */
+    suspend fun replaceAll(data: DataSet, historyEntry: Boolean, onlyIfNothingPending: Boolean = false): Boolean =
+        db.withTransaction {
+            if (onlyIfNothingPending && syncDao.pendingCount() > 0) return@withTransaction false
+            val groups = data.groups.toMutableList()
+            if (groups.none { it.isDefault }) groups += Group(BuiltIn.NO_GROUP_ID, "No group", true)
+            val defaultId = groups.first { it.isDefault }.id
+            val groupIds = groups.map { it.id }.toSet()
+            val fieldIds = data.fields.map { it.id }.toSet()
+
+            dao.clearValues(); dao.clearPersons(); dao.clearFields(); dao.clearGroups()
+            dao.upsertGroups(groups.map { it.toEntity() })
+            dao.upsertFields(data.fields.map { it.toEntity() })
+            data.persons.forEach { p ->
+                writePerson(
+                    p.copy(
+                        groupId = if (p.groupId in groupIds) p.groupId else defaultId,
+                        values = p.values.filterKeys { it in fieldIds }
+                    )
+                )
+            }
+            if (historyEntry) addHistory(HistoryType.SYNCED, "", null, null, null)
+            true
         }
-    }
 
-    suspend fun restoreGroup(d: DeletedGroup) = db.withTransaction {
-        groups.insert(d.group)                                   // same id as before
-        persons.moveBack(d.memberIds, groups.getDefault().id, d.group.id)
-    }
+    suspend fun photos(): List<String> = dao.photos()
 
+    // ---- cached server profile ----
 
-
-    fun observeFieldDefs() = fields.observeDefs()
-    suspend fun addField(name: String, type: FieldType = FieldType.TEXT) =
-        fields.insertDef(FieldDef(name = name.trim(), type = type, position = fields.maxPosition() + 1))
-    suspend fun renameField(def: FieldDef, name: String) =
-        fields.updateDef(def.copy(name = name.trim(), builtInKey = null))
-    suspend fun deleteField(def: FieldDef): DeletedField? {
-        if (!def.deletable) return null                          // Facts
-        return db.withTransaction {
-            val values = fields.valuesForField(def.id)
-            fields.deleteDef(def.id)                             // values removed by CASCADE
-            DeletedField(def, values)
-        }
-    }
-
-    suspend fun restoreField(d: DeletedField) = db.withTransaction {
-        fields.insertDef(d.def)                                  // same id and position
-        val existing = persons.getAll().mapTo(HashSet()) { it.id }
-        fields.upsertValues(d.values.filter { it.personId in existing })   // skip people deleted since
-    }
-
-
-
-    
-    fun observeSetting(key: String) = settings.observe(key)
-    suspend fun setSetting(key: String, value: String) = settings.set(Setting(key, value))
-
-    fun observeReminders() = db.reminderDao().observeAll()
-    suspend fun getAllPeople(): List<Person> = persons.getAll()
-    suspend fun reminderSent(personId: Long, birthday: LocalDate, daysBefore: Int): Boolean =
-        db.reminderDao().exists(personId, birthday, daysBefore)
-    suspend fun logReminder(log: ReminderLog) = db.reminderDao().insert(log)
-
-
-
-    fun getSettingBlocking(key: String): String? =
-        db.openHelper.readableDatabase
-            .query("SELECT value FROM settings WHERE `key` = ?", arrayOf(key))
-            .use { if (it.moveToFirst()) it.getString(0) else null }
-
-    suspend fun exportAll(): LocalData = db.withTransaction {
-        LocalData(groups.getAll(), fields.getAllDefs(), persons.getAll(), fields.getAllValues())
-    }
+    fun observeServerProfile(): Flow<ServerProfile?> = syncDao.observeProfile().map { it?.toDomain() }
+    suspend fun saveServerProfile(profile: ServerProfileEntity) = syncDao.saveProfile(profile)
 }
-
-data class LocalData(
-    val groups: List<Group>,
-    val fields: List<FieldDef>,
-    val persons: List<Person>,
-    val values: List<FieldValue>
-)
